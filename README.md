@@ -15,6 +15,8 @@ MelvinBot posts the first proposal on every External issue. If the C+ accepts it
 
 Each alert shows MelvinBot's status, the proposal count, the C+, the platforms (`web`, `no-web` or `unknown` label), and warnings: contributors mentioning backend, "not a bug" or "can't reproduce", and reports that need reproduction. "Dead" only counts what the assigned team says, since contributors often guess.
 
+Alerts link to jobs through `redirect.github.com`. A plain `github.com` link would leave a public "mentioned this issue" backlink on the Expensify issue, showing everyone which jobs you track.
+
 A candidate is re-checked on every run for its first 6 hours, then hourly, for 10 days. If it goes nowhere (a proposal is accepted, the team calls it backend, someone starts fixing it, it's closed), its alert is closed with the reason.
 
 ## Files

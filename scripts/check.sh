@@ -83,6 +83,12 @@ describeJob() {
     jq -r -f "$CLASSIFIER" <<<"$json"
 }
 
+# Links through redirect.github.com, which GitHub doesn't treat as a reference. A plain github.com link would
+# put a public "mentioned this issue" backlink on the Expensify issue, showing everyone which jobs you track.
+toRedirectURL() {
+    echo "${1/#https:\/\/github.com\//https://redirect.github.com/}"
+}
+
 describeMelvin() {
     case "$1" in
         none) echo "hasn't posted yet" ;;
@@ -142,6 +148,7 @@ alertOnHelpWanted() {
     for number in $new; do
         details="$(describeJob "$number")" || { echo "Couldn't read #${number}, retrying next run"; continue; }
         IFS=$'\t' read -r title url platforms web issueState helpWanted melvin dead proposals cPlus warnings comments <<<"$details"
+        url="$(toRedirectURL "$url")"
         row="$(candidateRow "$number")"
         candidateAlert="$(cut -f2 <<<"$row")"
 
@@ -178,6 +185,7 @@ evaluateCandidate() {
 
     details="$(describeJob "$number")" || { echo "Couldn't read #${number}, retrying next run"; return 0; }
     IFS=$'\t' read -r title url platforms web issueState helpWanted melvin dead proposals cPlus warnings comments <<<"$details"
+    url="$(toRedirectURL "$url")"
 
     # Help Wanted jobs go through the POST NOW alert instead.
     if [[ "$helpWanted" == "yes" ]]; then
