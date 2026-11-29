@@ -1,23 +1,48 @@
 #!/usr/bin/env bash
-# Alerts the repo owner about Expensify/App jobs by opening issues in this repo (assigned to the owner, so
-# the GitHub mobile app sends a push notification). There are two kinds of alert:
-#   - "Candidate: prepare now": a new External bug that reproduces on desktop web but has no Help Wanted
-#     label yet. Proposals can't be posted until Help Wanted is added, so this is the window to reproduce
-#     the bug and write the proposal ahead of time.
-#   - "POST NOW": a job that just got Help Wanted. If it was a candidate, the alert links back to that alert.
-# State files record what has already been alerted, so each job alerts once per kind:
-#   seen.txt        Help Wanted jobs already alerted on, one number per line.
-#   candidates.txt  Candidates already seen, "<job number> <alert issue number or ->" per line.
+# Alerts the repo owner about Expensify/App jobs worth their time by opening issues in this repo. Alerts are
+# assigned to the owner, so the GitHub mobile app sends a push notification.
+#
+# How jobs reach contributors: MelvinBot posts the first proposal. If the C+ accepts it, Melvin implements it
+# and there is no job. Help Wanted is only added when the C+ turns Melvin's proposal down, and prepared
+# proposals from other contributors land within the same minute. So this watcher looks for the moment a job
+# becomes worth preparing (Melvin is unsure), and closes those alerts again when the job goes nowhere.
+#
+#   "Candidate #N": an External issue where MelvinBot has no proposal, ran out of time, or has low confidence,
+#                   the team hasn't closed it off, it can reproduce on desktop web, and it has few proposals.
+#   "POST NOW #N":  the job just got Help Wanted.
+#
+# State files, committed by the bot:
+#   seen.txt         Help Wanted jobs already alerted on, one number per line.
+#   candidates.tsv   "<job> <alert issue or -> <state> <first seen>" per line, tab separated. States:
+#                    tracking (re-checked, no alert), alerted (alert open, re-checked), dead, done (got
+#                    Help Wanted), expired (tracked too long), baseline (already open when v3 started).
+#   last-recheck.txt Unix time of the last hourly re-check of older candidates.
 set -euo pipefail
 
 UPSTREAM="Expensify/App"
 OWNER="${GITHUB_REPOSITORY_OWNER:?}"
 REPO="${GITHUB_REPOSITORY:?}"
 SEEN="seen.txt"
-CANDIDATES="candidates.txt"
-# Only recent candidates are checked each run. Older External issues are usually already being handled.
-CANDIDATE_WINDOW_DAYS=3
-BACKLOG_WINDOW_DAYS=14
+CANDIDATES="candidates.tsv"
+LEGACY_CANDIDATES="candidates.txt"
+LAST_RECHECK="last-recheck.txt"
+CLASSIFIER="$(dirname "$0")/classify.jq"
+
+# New External issues are discovered within this many days of being filed.
+DISCOVERY_DAYS=3
+# Candidates are re-checked for this long. Jobs that sit longer have usually gone internal or been decided.
+TRACK_DAYS=10
+# Candidates younger than this are re-checked on every run, since Melvin usually posts within the first hours.
+YOUNG_SECONDS=$((6 * 3600))
+# Older candidates are re-checked about once an hour, to stay well under the API rate limit.
+RECHECK_SECONDS=3300
+# A job with more proposals than this is already crowded.
+MAX_PROPOSALS=2
+
+NOW="$(date -u +%s)"
+labelsEnsured=false
+# Jobs already evaluated in this run, so a new candidate isn't read twice.
+evaluatedThisRun=" "
 
 # Retries a command up to 3 times, because a single dropped connection to the API shouldn't fail the run.
 retry() {
@@ -33,43 +58,78 @@ daysAgo() {
     date -u -d "$1 days ago" +%F 2>/dev/null || date -u -v-"$1"d +%F
 }
 
+# Converts an ISO timestamp to Unix time, with GNU date on the runner and BSD date on macOS.
+epochOf() {
+    date -u -d "$1" +%s 2>/dev/null || date -u -j -f "%Y-%m-%dT%H:%M:%SZ" "$1" +%s
+}
+
 ensureLabels() {
-    gh label create "candidate" --repo "$REPO" --color "FBCA04" --description "External bug without Help Wanted yet" --force >/dev/null
+    if [[ "$labelsEnsured" == true ]]; then
+        return
+    fi
+    gh label create "candidate" --repo "$REPO" --color "FBCA04" --description "MelvinBot is unsure: prepare a proposal" --force >/dev/null
     gh label create "post-now" --repo "$REPO" --color "D73A4A" --description "Help Wanted was just added" --force >/dev/null
     gh label create "web" --repo "$REPO" --color "0E8A16" --description "Reproduces on desktop web" --force >/dev/null
     gh label create "no-web" --repo "$REPO" --color "BFBFBF" --description "Not reported on desktop web" --force >/dev/null
     gh label create "unknown" --repo "$REPO" --color "C5DEF5" --description "Issue doesn't list its platforms" --force >/dev/null
+    labelsEnsured=true
 }
 
-# Prints one tab-separated line: title, url, checked platforms, web flag, comment count, proposal count,
-# and whether MelvinBot has posted a proposal. A proposal is any comment with the template's root cause heading.
+# Prints the classifier's tab-separated line for a job:
+# title, url, platforms, web, state, helpWanted, melvin, deadReason, proposals, cPlus, warnings, comments
 describeJob() {
-    retry gh issue view "$1" --repo "$UPSTREAM" --json title,url,body,comments --jq '
-        ([.body | split("\n")[] | select(test("^\\s*- \\[[xX]\\]")) | sub("^\\s*- \\[[xX]\\]\\s*"; "")]) as $platforms
-        | ([.comments[] | select(.body | test("### What is the root cause"))]) as $proposals
-        | [
-            .title,
-            .url,
-            (if ($platforms | length) == 0 then "not listed" else ($platforms | join(", ")) end),
-            (if ($platforms | length) == 0 then "unknown"
-             elif ($platforms | map(select(test("^(Windows|MacOS):"))) | length) > 0 then "web"
-             else "no-web" end),
-            (.comments | length),
-            ($proposals | length),
-            (if ($proposals | map(select(.author.login == "MelvinBot")) | length) > 0 then "yes" else "no" end)
-          ] | @tsv'
+    local json
+    json="$(retry gh issue view "$1" --repo "$UPSTREAM" --json number,title,url,body,labels,state,assignees,comments)" || return 1
+    jq -r -f "$CLASSIFIER" <<<"$json"
+}
+
+describeMelvin() {
+    case "$1" in
+        none) echo "hasn't posted yet" ;;
+        analysis) echo "posted an analysis but no proposal" ;;
+        timeout) echo "ran out of time" ;;
+        implementing) echo "is implementing its proposal" ;;
+        prop-*) echo "proposed with ${1#prop-} confidence" ;;
+        *) echo "$1" ;;
+    esac
+}
+
+# Melvin's proposal is likely to be turned down, which is when the C+ opens the job to contributors.
+isMelvinUnsure() {
+    [[ "$1" == "analysis" || "$1" == "timeout" || "$1" == "prop-low" ]]
 }
 
 # Opens an alert issue and prints its number.
 openAlert() {
-    local title="$1" body="$2" labels="$3"
-    gh issue create --repo "$REPO" --title "$title" --assignee "$OWNER" --label "$labels" --body "$body" | grep -oE '[0-9]+$'
+    ensureLabels
+    gh issue create --repo "$REPO" --title "$1" --assignee "$OWNER" --label "$3" --body "$2" | grep -oE '[0-9]+$'
 }
 
-# Records the current Help Wanted jobs without alerting when there is no state yet, so the first run
-# doesn't open an alert for every open job.
+closeAlert() {
+    gh issue comment "$1" --repo "$REPO" --body "No longer worth preparing: $2." >/dev/null
+    gh issue close "$1" --repo "$REPO" --reason "not planned" >/dev/null
+}
+
+candidateRow() {
+    awk -F'\t' -v job="$1" '$1 == job' "$CANDIDATES" 2>/dev/null | head -n 1
+}
+
+# Replaces the job's row in candidates.tsv: job, alert, state, first seen.
+setCandidate() {
+    { awk -F'\t' -v job="$1" '$1 != job' "$CANDIDATES" 2>/dev/null || true; printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4"; } >"${CANDIDATES}.tmp"
+    mv "${CANDIDATES}.tmp" "$CANDIDATES"
+}
+
+# Prints "<number> <createdAt>" for open External issues without Help Wanted filed since the given date.
+# Tasks (payments, product decisions) and paused or paid jobs aren't proposal work.
+listCandidates() {
+    retry gh issue list --repo "$UPSTREAM" --label External --state open --search "-label:\"Help Wanted\" -label:Task created:>=$1" --limit 300 \
+        --json number,title,createdAt \
+        --jq '.[] | select(.title | test("\\[(Due for payment|HOLD|Awaiting|Payment)"; "i") | not) | "\(.number) \(.createdAt)"'
+}
+
 alertOnHelpWanted() {
-    local current new number details title url platforms web comments proposals melvin candidateAlert body
+    local current new number details title url platforms web issueState helpWanted melvin dead proposals cPlus warnings comments row candidateAlert body alerted=""
     current="$(retry gh issue list --repo "$UPSTREAM" --label "Help Wanted" --state open --limit 300 --json number --jq '.[].number' | sort)"
 
     if [[ ! -f "$SEEN" ]]; then
@@ -79,80 +139,138 @@ alertOnHelpWanted() {
     fi
 
     new="$(comm -13 <(sort "$SEEN") <(printf '%s\n' "$current"))"
-    local alerted=""
     for number in $new; do
         details="$(describeJob "$number")" || { echo "Couldn't read #${number}, retrying next run"; continue; }
-        IFS=$'\t' read -r title url platforms web comments proposals melvin <<<"$details"
-        candidateAlert="$(awk -v n="$number" '$1 == n && $2 != "-" {print $2}' "$CANDIDATES" 2>/dev/null || true)"
-        body="$(printf '%s\n\n- Proposals so far: **%s** (MelvinBot: %s)\n- Comments: %s\n- Platforms: %s\n' "$url" "$proposals" "$melvin" "$comments" "$platforms")"
-        if [[ -n "$candidateAlert" ]]; then
+        IFS=$'\t' read -r title url platforms web issueState helpWanted melvin dead proposals cPlus warnings comments <<<"$details"
+        row="$(candidateRow "$number")"
+        candidateAlert="$(cut -f2 <<<"$row")"
+
+        body="$(printf '%s\n\n- Proposals so far: **%s**\n- MelvinBot: %s\n- C+: %s\n- Platforms: %s\n- Warnings: %s\n' \
+            "$url" "$proposals" "$(describeMelvin "$melvin")" "${cPlus/#-/unknown}" "$platforms" "$warnings")"
+        if [[ -n "$candidateAlert" && "$candidateAlert" != "-" ]]; then
             body+="$(printf '\nYou were alerted about this as a candidate in #%s.\n' "$candidateAlert")"
         fi
         body+="$(printf '\nRead the existing proposals before posting: ProposalPolice withdraws near-duplicates.')"
+
         openAlert "POST NOW #${number}: ${title}" "$body" "post-now,${web}" >/dev/null
-        echo "Help Wanted alert for #${number} (${proposals} proposals, ${web})"
+        echo "Help Wanted alert for #${number} (${proposals} proposals, Melvin ${melvin})"
         alerted+="${number}"$'\n'
+        if [[ -n "$row" ]]; then
+            setCandidate "$number" "${candidateAlert:--}" done "$(cut -f4 <<<"$row")"
+        fi
     done
 
-    # Record the jobs already known plus the ones alerted on now. A job that couldn't be read stays out,
-    # so the next run alerts on it. Jobs whose label was removed stay in, so they don't alert twice.
+    # Record the jobs already known plus the ones alerted on now. A job that couldn't be read stays out, so the
+    # next run alerts on it. Jobs whose label was removed stay in, so they don't alert twice.
     sort -u "$SEEN" <(printf '%s' "$alerted") | grep -v '^$' >"${SEEN}.tmp" || true
     mv "${SEEN}.tmp" "$SEEN"
 }
 
-# Lists open External issues created since the given date that don't have Help Wanted.
-listCandidates() {
-    # Finished or paused jobs ("[Due for payment ...]", "[HOLD ...]", "[Awaiting ...]") aren't available.
-    retry gh issue list --repo "$UPSTREAM" --label External --state open --search "-label:\"Help Wanted\" created:>=$1" --limit 300 \
-        --json number,title,labels \
-        --jq '.[] | select([.labels[].name] | index("Bug")) | select(.title | test("^\\[(Due for payment|HOLD|Awaiting)"; "i") | not) | .number' | sort
-}
+# Re-reads a candidate and moves it to its next state, opening or closing its alert as needed.
+evaluateCandidate() {
+    local number="$1" firstSeen="$2" row alert state details title url platforms web issueState helpWanted melvin dead proposals cPlus warnings comments body
+    row="$(candidateRow "$number")"
+    alert="$(cut -f2 <<<"$row")"
+    alert="${alert:--}"
+    state="$(cut -f3 <<<"$row")"
+    state="${state:-tracking}"
+    evaluatedThisRun+="${number} "
 
-alertOnCandidates() {
-    local number details title url platforms web comments proposals melvin alert body rows=""
-    if [[ ! -f "$CANDIDATES" ]]; then
-        # First run: one summary issue for the recent backlog instead of an alert per issue.
-        for number in $(listCandidates "$(daysAgo "$BACKLOG_WINDOW_DAYS")"); do
-            details="$(describeJob "$number")" || continue
-            IFS=$'\t' read -r title url platforms web comments proposals melvin <<<"$details"
-            echo "$number -" >>"$CANDIDATES"
-            # Jobs with two or more proposals are already crowded, so they aren't worth listing.
-            if [[ "$web" != "no-web" && "$proposals" -le 1 ]]; then
-                rows+="$(printf '| #%s | %s | %s | %s | %s |' "$number" "${title//|/-}" "$web" "$proposals" "$melvin")"$'\n'
-            fi
-        done
-        touch "$CANDIDATES"
-        if [[ -n "$rows" ]]; then
-            body="$(printf 'External bugs from the last %s days with no Help Wanted yet, at most one proposal, and desktop web listed (or no platforms listed). Pick one to prepare.\n\n| Job | Title | Platforms | Proposals | MelvinBot |\n|---|---|---|---|---|\n%s' "$BACKLOG_WINDOW_DAYS" "$rows")"
-            openAlert "Candidate backlog: $(grep -c '' <<<"$rows") web bugs to prepare" "$body" "candidate,web" >/dev/null
-        fi
-        echo "First run: recorded $(wc -l <"$CANDIDATES" | tr -d ' ') candidates and opened a backlog summary."
-        return
+    details="$(describeJob "$number")" || { echo "Couldn't read #${number}, retrying next run"; return 0; }
+    IFS=$'\t' read -r title url platforms web issueState helpWanted melvin dead proposals cPlus warnings comments <<<"$details"
+
+    # Help Wanted jobs go through the POST NOW alert instead.
+    if [[ "$helpWanted" == "yes" ]]; then
+        return 0
     fi
 
-    for number in $(comm -13 <(awk '{print $1}' "$CANDIDATES" | sort) <(listCandidates "$(daysAgo "$CANDIDATE_WINDOW_DAYS")")); do
-        details="$(describeJob "$number")" || { echo "Couldn't read #${number}, retrying next run"; continue; }
-        IFS=$'\t' read -r title url platforms web comments proposals melvin <<<"$details"
-        alert="-"
-        # Only bugs that can reproduce on desktop web are worth preparing in this setup. The others
-        # still get a POST NOW alert if they get Help Wanted.
-        if [[ "$web" != "no-web" ]]; then
-            body="$(printf '%s\n\n- Platforms: %s\n- Proposals so far: **%s** (MelvinBot: %s)\n- Comments: %s\n\nNo Help Wanted yet, so your proposal would be hidden. Reproduce it and prepare the proposal now, then post when the POST NOW alert arrives.' "$url" "$platforms" "$proposals" "$melvin" "$comments")"
-            alert="$(openAlert "Candidate #${number}: ${title}" "$body" "candidate,${web}")"
-            echo "Candidate alert for #${number}"
+    if [[ "$dead" != "-" ]]; then
+        if [[ "$state" == "alerted" ]]; then
+            closeAlert "$alert" "$dead"
+            echo "Closed candidate alert #${alert} for #${number}: ${dead}"
         fi
-        echo "$number $alert" >>"$CANDIDATES"
-    done
+        setCandidate "$number" "$alert" dead "$firstSeen"
+        return 0
+    fi
+
+    if [[ "$state" == "tracking" ]] && isMelvinUnsure "$melvin" && [[ "$web" != "no-web" && "$proposals" -le "$MAX_PROPOSALS" ]]; then
+        body="$(printf '%s\n\n- MelvinBot: **%s**\n- Proposals so far: **%s**\n- C+: %s\n- Platforms: %s\n- Warnings: %s\n\nMelvinBot is unsure, so the C+ is likely to open this to contributors. Check the warnings, reproduce it and prepare the proposal now, then post it when the POST NOW alert arrives. Proposals posted before Help Wanted are hidden.\n\nThis alert closes itself if the job goes nowhere (a proposal is accepted, the team calls it backend, and so on).' \
+            "$url" "$(describeMelvin "$melvin")" "$proposals" "${cPlus/#-/unknown}" "$platforms" "$warnings")"
+        alert="$(openAlert "Candidate #${number}: ${title}" "$body" "candidate,${web}")"
+        echo "Candidate alert for #${number} (Melvin ${melvin}, ${proposals} proposals)"
+        state="alerted"
+    fi
+    setCandidate "$number" "$alert" "$state" "$firstSeen"
 }
 
-ensureLabels
-alertOnHelpWanted
-alertOnCandidates
+# When v3 first runs, issues that are already open are recorded as a baseline without alerts. They were
+# reviewed by hand when this version was written, and alerting on all of them would bury the new ones.
+recordBaseline() {
+    local number createdAt
+    touch "$CANDIDATES"
+    if [[ -f "$LEGACY_CANDIDATES" ]]; then
+        while read -r number _; do
+            [[ -n "$number" ]] && setCandidate "$number" - baseline -
+        done <"$LEGACY_CANDIDATES"
+        git rm -q "$LEGACY_CANDIDATES"
+    fi
+    while read -r number createdAt; do
+        [[ -n "$number" && -z "$(candidateRow "$number")" ]] && setCandidate "$number" - baseline "$createdAt"
+    done < <(listCandidates "$(daysAgo "$TRACK_DAYS")")
+    echo "First v3 run: recorded $(wc -l <"$CANDIDATES" | tr -d ' ') open issues as a baseline without alerting."
+}
 
-if [[ -n "$(git status --porcelain -- "$SEEN" "$CANDIDATES")" ]]; then
+discoverCandidates() {
+    local number createdAt
+    while read -r number createdAt; do
+        if [[ -n "$number" && -z "$(candidateRow "$number")" ]]; then
+            setCandidate "$number" - tracking "$createdAt"
+            evaluateCandidate "$number" "$createdAt"
+        fi
+    done < <(listCandidates "$(daysAgo "$DISCOVERY_DAYS")")
+}
+
+recheckCandidates() {
+    local isHourlyDue=false lastRecheck number alert state firstSeen age
+    lastRecheck="$(cat "$LAST_RECHECK" 2>/dev/null || echo 0)"
+    if ((NOW - lastRecheck >= RECHECK_SECONDS)); then
+        isHourlyDue=true
+        echo "$NOW" >"$LAST_RECHECK"
+    fi
+
+    # Read the rows up front, because evaluateCandidate rewrites the file.
+    while IFS=$'\t' read -r number alert state firstSeen; do
+        [[ "$state" == "tracking" || "$state" == "alerted" ]] || continue
+        [[ "$evaluatedThisRun" == *" ${number} "* ]] && continue
+        age=$((NOW - $(epochOf "$firstSeen")))
+        if ((age > TRACK_DAYS * 86400)); then
+            setCandidate "$number" "$alert" expired "$firstSeen"
+        elif ((age < YOUNG_SECONDS)) || [[ "$isHourlyDue" == true ]]; then
+            evaluateCandidate "$number" "$firstSeen"
+        fi
+    done < <(cat "$CANDIDATES")
+}
+
+alertOnHelpWanted
+if [[ ! -f "$CANDIDATES" ]]; then
+    recordBaseline
+else
+    discoverCandidates
+    recheckCandidates
+fi
+
+if [[ -n "$(git status --porcelain -- "$SEEN" "$CANDIDATES" "$LEGACY_CANDIDATES" "$LAST_RECHECK")" ]]; then
     git config user.name "github-actions[bot]"
     git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-    git add "$SEEN" "$CANDIDATES"
-    git commit -m "Record seen jobs"
-    git push
+    # Stage only files that exist: git add fails on a missing path, and last-recheck.txt isn't written on the
+    # first run. The legacy file is staged separately so its deletion is committed.
+    for stateFile in "$SEEN" "$CANDIDATES" "$LAST_RECHECK"; do
+        if [[ -e "$stateFile" ]]; then
+            git add -- "$stateFile"
+        fi
+    done
+    git add -A -- "$LEGACY_CANDIDATES" 2>/dev/null || true
+    git commit -q -m "Record seen jobs"
+    git pull -q --rebase
+    git push -q
 fi

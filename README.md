@@ -1,14 +1,25 @@
 # Expensify job watcher
 
-A GitHub Actions workflow checks [Expensify/App](https://github.com/Expensify/App) every 5 minutes and opens an issue here for each job worth knowing about. Alerts are assigned to the repo owner, so the GitHub mobile app sends a push notification.
+A GitHub Actions workflow checks [Expensify/App](https://github.com/Expensify/App) every 5 minutes and opens an issue here when a job is worth your time. Alerts are assigned to the repo owner, so the GitHub mobile app sends a push notification.
 
-| Alert | When | What to do |
-|---|---|---|
-| **Candidate #N** (`candidate`) | A new External bug that lists desktop web (or no platforms) and has no Help Wanted yet | Reproduce it and prepare the proposal. Proposals posted before Help Wanted are hidden, so don't post yet. |
-| **POST NOW #N** (`post-now`) | A job just got Help Wanted | Post the prepared proposal. Links back to the candidate alert if there was one. |
+## How jobs reach contributors
 
-Every alert shows the job's platforms (`web`, `no-web` or `unknown` label), how many proposals it already has, and whether MelvinBot has posted one. Melvin's proposal is reviewed first, so yours needs a meaningfully different fix.
+MelvinBot posts the first proposal on every External issue. If the C+ accepts it, Melvin implements it and there is no job. `Help Wanted` is added only when the C+ turns Melvin's proposal down ("🆘 C+ Help Wanted"), and prepared proposals from other contributors land within the same minute. So the time to prepare is while Melvin is unsure, before the label.
 
-- `seen.txt` lists Help Wanted jobs already alerted on, and `candidates.txt` the candidates already seen. On the first run, current jobs are recorded without alerts, and recent candidates go into one backlog summary issue.
+## Alerts
+
+| Alert                          | When                                                                                                                                                                                                                                                | What to do                                                                                                             |
+| ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| **Candidate #N** (`candidate`) | MelvinBot posted only an analysis, ran out of time, or has low confidence. The team hasn't accepted anything, called it backend or expected behavior, or started fixing it. It lists desktop web (or no platforms), and it has at most 2 proposals. | Check the warnings, reproduce it and prepare the proposal. Don't post until Help Wanted: earlier proposals are hidden. |
+| **POST NOW #N** (`post-now`)   | A job just got `Help Wanted`                                                                                                                                                                                                                        | Post your prepared proposal. Links back to the candidate alert if there was one.                                       |
+
+Each alert shows MelvinBot's status, the proposal count, the C+, the platforms (`web`, `no-web` or `unknown` label), and warnings: contributors mentioning backend, "not a bug" or "can't reproduce", and reports that need reproduction. "Dead" only counts what the assigned team says, since contributors often guess.
+
+A candidate is re-checked on every run for its first 6 hours, then hourly, for 10 days. If it goes nowhere (a proposal is accepted, the team calls it backend, someone starts fixing it, it's closed), its alert is closed with the reason.
+
+## Files
+
+- `scripts/check.sh` runs each check. `scripts/classify.jq` reads one issue and decides its status.
+- `seen.txt` lists Help Wanted jobs already alerted on. `candidates.tsv` tracks candidates (job, alert, state, first seen). `last-recheck.txt` is the time of the last hourly re-check.
 - Run it by hand from the Actions tab with **Run workflow**.
-- GitHub disables scheduled workflows after 60 days with no repo activity. The workflow commits its state files whenever it sees a new job, which normally keeps it active. If alerts stop, re-enable it from the Actions tab.
+- GitHub disables scheduled workflows after 60 days with no repo activity. The workflow commits its state files regularly, which normally keeps it active. If alerts stop, re-enable it from the Actions tab.
