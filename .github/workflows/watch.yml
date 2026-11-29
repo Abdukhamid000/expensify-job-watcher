@@ -1,0 +1,26 @@
+name: Watch Help Wanted jobs
+
+on:
+    schedule:
+        # Every 5 minutes. GitHub often starts scheduled runs 5-15 minutes late under load.
+        - cron: '*/5 * * * *'
+    workflow_dispatch:
+
+permissions:
+    contents: write
+    issues: write
+
+concurrency:
+    group: watch
+    cancel-in-progress: false
+
+jobs:
+    check:
+        runs-on: ubuntu-latest
+        timeout-minutes: 5
+        steps:
+            - uses: actions/checkout@v4
+            - name: Alert on new Help Wanted jobs
+              run: bash scripts/check.sh
+              env:
+                  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
