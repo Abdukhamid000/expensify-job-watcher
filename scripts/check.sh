@@ -20,7 +20,6 @@
 set -euo pipefail
 
 UPSTREAM="Expensify/App"
-OWNER="${GITHUB_REPOSITORY_OWNER:?}"
 REPO="${GITHUB_REPOSITORY:?}"
 SEEN="seen.txt"
 CANDIDATES="candidates.tsv"
@@ -125,7 +124,7 @@ notifyTelegram() {
 openAlert() {
     local number icon
     ensureLabels
-    number="$(gh issue create --repo "$REPO" --title "$1" --assignee "$OWNER" --label "$3" --body "$2" | grep -oE '[0-9]+$')" || return 1
+    number="$(gh issue create --repo "$REPO" --title "$1" --label "$3" --body "$2" | grep -oE '[0-9]+$')" || return 1
     case "$1" in
         POST\ NOW*) icon="🔴" ;;
         Likely*) icon="🟠" ;;

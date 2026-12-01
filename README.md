@@ -1,6 +1,6 @@
 # Expensify job watcher
 
-A GitHub Actions workflow checks [Expensify/App](https://github.com/Expensify/App) every 5 minutes and opens an issue here when a job is worth your time. Alerts are assigned to the repo owner, so the GitHub mobile app sends a push notification.
+A GitHub Actions workflow checks [Expensify/App](https://github.com/Expensify/App) every 5 minutes and opens an issue here when a job is worth your time. Alerts arrive on Telegram (see below). The issues are a silent log: they aren't assigned to anyone, and the repo is set to Ignore so GitHub doesn't notify.
 
 ## How jobs reach contributors
 
