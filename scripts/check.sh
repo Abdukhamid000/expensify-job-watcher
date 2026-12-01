@@ -309,6 +309,13 @@ if [[ -n "$(git status --porcelain -- "$SEEN" "$CANDIDATES" "$LEGACY_CANDIDATES"
     done
     git add -A -- "$LEGACY_CANDIDATES" 2>/dev/null || true
     git commit -q -m "Record seen jobs"
-    git pull -q --rebase
+    # Another run can save state first (for example when a run is triggered by hand while the scheduled one
+    # is going). Their state wins: this run's changes are recalculated on the next run, and failing here would
+    # only send a failure email.
+    if ! git pull -q --rebase; then
+        git rebase --abort
+        echo "Another run saved newer state first. Dropping this run's state changes."
+        exit 0
+    fi
     git push -q
 fi
