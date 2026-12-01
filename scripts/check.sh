@@ -112,10 +112,37 @@ isMelvinBeatable() {
     isMelvinUnsure "$1" || [[ "$1" == "prop-unknown" || "$1" == "none" ]]
 }
 
-# Opens an alert issue and prints its number.
+# Sends a short copy of an alert to Telegram when TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are set. It writes
+# only to stderr, because callers capture openAlert's stdout as the alert number, and a failed send never
+# stops the watcher.
+notifyTelegram() {
+    [[ -n "${TELEGRAM_BOT_TOKEN:-}" && -n "${TELEGRAM_CHAT_ID:-}" ]] || return 0
+    local status
+    status="$(curl -s --max-time 15 -o /dev/null -w '%{http_code}' "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+        --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" --data-urlencode "text=$1" \
+        --data-urlencode 'link_preview_options={"is_disabled":true}')" || true
+    if [[ "$status" != "200" ]]; then
+        echo "Telegram message failed (HTTP ${status:-none})" >&2
+    fi
+}
+
+# Opens an alert issue, sends a short copy to Telegram and prints the issue's number. It fails when the issue
+# can't be created, so the run stops before recording an alert that doesn't exist.
 openAlert() {
+    local number icon
     ensureLabels
-    gh issue create --repo "$REPO" --title "$1" --assignee "$OWNER" --label "$3" --body "$2" | grep -oE '[0-9]+$'
+    number="$(gh issue create --repo "$REPO" --title "$1" --assignee "$OWNER" --label "$3" --body "$2" | grep -oE '[0-9]+$')" || return 1
+    case "$1" in
+        POST\ NOW*) icon="🔴" ;;
+        Likely*) icon="🟠" ;;
+        *) icon="🟡" ;;
+    esac
+    # Telegram gets direct links, which open in the GitHub app. Redirect links only matter in this public repo,
+    # where they keep alerts from leaving backlinks on Expensify issues.
+    notifyTelegram "$(printf '%s %s\n%s\n%s\nAlert: https://github.com/%s/issues/%s' "$icon" "$1" \
+        "$(head -n 1 <<<"$2" | sed 's#^https://redirect\.github\.com/#https://github.com/#')" \
+        "$(grep -E '^- ' <<<"$2" | sed 's/\*\*//g')" "$REPO" "$number")"
+    echo "$number"
 }
 
 closeAlert() {
@@ -212,6 +239,10 @@ evaluateCandidate() {
         if [[ "$soonAlert" != "-" ]]; then
             closeAlert "$soonAlert" "$dead"
             echo "Closed likely-soon alert #${soonAlert} for #${number}: ${dead}"
+        fi
+        # One Telegram message per job, even when both of its alerts were open.
+        if [[ "$state" == "alerted" || "$soonAlert" != "-" ]]; then
+            notifyTelegram "$(printf '⚪ Stop preparing #%s: %s\nReason: %s\nhttps://github.com/%s/issues/%s' "$number" "$title" "$dead" "$UPSTREAM" "$number")"
         fi
         setCandidate "$number" "$alert" dead "$firstSeen" "$soonAlert"
         return 0

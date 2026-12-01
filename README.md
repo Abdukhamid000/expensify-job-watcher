@@ -26,3 +26,10 @@ A candidate is re-checked on every run for its first 6 hours, then hourly, for 1
 - `seen.txt` lists Help Wanted jobs already alerted on. `candidates.tsv` tracks candidates (job, alert, state, first seen). `last-recheck.txt` is the time of the last hourly re-check.
 - Run it by hand from the Actions tab with **Run workflow**.
 - GitHub disables scheduled workflows after 60 days with no repo activity. The workflow commits its state files regularly, which normally keeps it active. If alerts stop, re-enable it from the Actions tab.
+
+## Telegram
+
+Every alert is also sent to Telegram when the repo has the secrets `TELEGRAM_BOT_TOKEN` (from Telegram's BotFather) and `TELEGRAM_CHAT_ID`:
+🟡 Candidate, 🟠 Likely Help Wanted soon, 🔴 POST NOW, ⚪ stop preparing.
+
+The `Telegram` workflow forwards issues the owner opens here (🟢). That is how the proposal poster's "Posted your proposal" notices arrive, so the EC2 never needs the bot token. To replace the bot token, update the `TELEGRAM_BOT_TOKEN` secret under Settings → Secrets and variables → Actions.

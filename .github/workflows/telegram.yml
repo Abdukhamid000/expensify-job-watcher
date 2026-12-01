@@ -1,0 +1,36 @@
+name: Telegram
+
+# The proposal poster on EC2 reports each proposal it posts by opening an issue here with the owner's token.
+# This forwards those issues to Telegram, so the bot token is stored only in this repo's secrets.
+# The watcher's own alerts are opened with GITHUB_TOKEN, which never starts workflows, and check.sh sends
+# them itself.
+on:
+  issues:
+    types: [opened]
+
+permissions: {}
+
+jobs:
+  forward:
+    # Anyone can open an issue in a public repo, so only the owner's issues are forwarded.
+    if: github.event.issue.user.login == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Forward the issue to Telegram
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          # Issue text goes through the environment, never into the script itself, so it can't run as code.
+          TITLE: ${{ github.event.issue.title }}
+          BODY: ${{ github.event.issue.body }}
+          ISSUE_URL: ${{ github.event.issue.html_url }}
+        run: |
+          # Direct links open in the GitHub app. Redirect links only matter inside this public repo.
+          body="$(printf '%s' "${BODY:0:3000}" | sed 's#https://redirect\.github\.com/#https://github.com/#g')"
+          text="$(printf '🟢 %s\n%s\n\nNotice: %s' "$TITLE" "$body" "$ISSUE_URL")"
+          status="$(curl -s --max-time 15 -o /dev/null -w '%{http_code}' "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+            --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" --data-urlencode "text=${text}" \
+            --data-urlencode 'link_preview_options={"is_disabled":true}')"
+          echo "Telegram answered HTTP ${status}"
+          test "$status" = "200"
