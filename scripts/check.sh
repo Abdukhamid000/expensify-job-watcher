@@ -72,6 +72,7 @@ ensureLabels() {
     gh label create "web" --repo "$REPO" --color "0E8A16" --description "Reproduces on desktop web" --force >/dev/null
     gh label create "no-web" --repo "$REPO" --color "BFBFBF" --description "Not reported on desktop web" --force >/dev/null
     gh label create "unknown" --repo "$REPO" --color "C5DEF5" --description "Issue doesn't list its platforms" --force >/dev/null
+    gh label create "hw-soon" --repo "$REPO" --color "FF7B00" --description "Help Wanted is likely soon: finish and approve your proposal" --force >/dev/null
     labelsEnsured=true
 }
 
@@ -105,6 +106,12 @@ isMelvinUnsure() {
     [[ "$1" == "analysis" || "$1" == "timeout" || "$1" == "prop-low" ]]
 }
 
+# Whether Help Wanted can still follow. In the 2026-11 study, no issue where Melvin proposed with Medium or
+# High confidence got Help Wanted (0 of 79), while unstated confidence occasionally did.
+isMelvinBeatable() {
+    isMelvinUnsure "$1" || [[ "$1" == "prop-unknown" || "$1" == "none" ]]
+}
+
 # Opens an alert issue and prints its number.
 openAlert() {
     ensureLabels
@@ -120,9 +127,9 @@ candidateRow() {
     awk -F'\t' -v job="$1" '$1 == job' "$CANDIDATES" 2>/dev/null | head -n 1
 }
 
-# Replaces the job's row in candidates.tsv: job, alert, state, first seen.
+# Replaces the job's row in candidates.tsv: job, alert, state, first seen, "likely soon" alert.
 setCandidate() {
-    { awk -F'\t' -v job="$1" '$1 != job' "$CANDIDATES" 2>/dev/null || true; printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4"; } >"${CANDIDATES}.tmp"
+    { awk -F'\t' -v job="$1" '$1 != job' "$CANDIDATES" 2>/dev/null || true; printf '%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "${5:--}"; } >"${CANDIDATES}.tmp"
     mv "${CANDIDATES}.tmp" "$CANDIDATES"
 }
 
@@ -135,7 +142,7 @@ listCandidates() {
 }
 
 alertOnHelpWanted() {
-    local current new number details title url platforms web issueState helpWanted melvin dead proposals cPlus warnings comments row candidateAlert body alerted=""
+    local current new number details title url platforms web issueState helpWanted melvin dead proposals cPlus warnings comments engagement row candidateAlert soonAlert body alerted=""
     current="$(retry gh issue list --repo "$UPSTREAM" --label "Help Wanted" --state open --limit 300 --json number --jq '.[].number' | sort)"
 
     if [[ ! -f "$SEEN" ]]; then
@@ -147,23 +154,26 @@ alertOnHelpWanted() {
     new="$(comm -13 <(sort "$SEEN") <(printf '%s\n' "$current"))"
     for number in $new; do
         details="$(describeJob "$number")" || { echo "Couldn't read #${number}, retrying next run"; continue; }
-        IFS=$'\t' read -r title url platforms web issueState helpWanted melvin dead proposals cPlus warnings comments <<<"$details"
+        IFS=$'\t' read -r title url platforms web issueState helpWanted melvin dead proposals cPlus warnings comments engagement <<<"$details"
         url="$(toRedirectURL "$url")"
         row="$(candidateRow "$number")"
         candidateAlert="$(cut -f2 <<<"$row")"
+        soonAlert="$(cut -f5 <<<"$row")"
 
         body="$(printf '%s\n\n- Proposals so far: **%s**\n- MelvinBot: %s\n- C+: %s\n- Platforms: %s\n- Warnings: %s\n' \
             "$url" "$proposals" "$(describeMelvin "$melvin")" "${cPlus/#-/unknown}" "$platforms" "$warnings")"
         if [[ -n "$candidateAlert" && "$candidateAlert" != "-" ]]; then
             body+="$(printf '\nYou were alerted about this as a candidate in #%s.\n' "$candidateAlert")"
         fi
-        body+="$(printf '\nRead the existing proposals before posting: ProposalPolice withdraws near-duplicates.')"
+        if [[ -n "$soonAlert" && "$soonAlert" != "-" ]]; then
+            body+="$(printf '\nIt was flagged as likely soon in #%s.\n' "$soonAlert")"
+        fi
 
         openAlert "POST NOW #${number}: ${title}" "$body" "post-now,${web}" >/dev/null
         echo "Help Wanted alert for #${number} (${proposals} proposals, Melvin ${melvin})"
         alerted+="${number}"$'\n'
         if [[ -n "$row" ]]; then
-            setCandidate "$number" "${candidateAlert:--}" done "$(cut -f4 <<<"$row")"
+            setCandidate "$number" "${candidateAlert:--}" done "$(cut -f4 <<<"$row")" "${soonAlert:--}"
         fi
     done
 
@@ -175,16 +185,18 @@ alertOnHelpWanted() {
 
 # Re-reads a candidate and moves it to its next state, opening or closing its alert as needed.
 evaluateCandidate() {
-    local number="$1" firstSeen="$2" row alert state details title url platforms web issueState helpWanted melvin dead proposals cPlus warnings comments body
+    local number="$1" firstSeen="$2" row alert state soonAlert details title url platforms web issueState helpWanted melvin dead proposals cPlus warnings comments engagement body
     row="$(candidateRow "$number")"
     alert="$(cut -f2 <<<"$row")"
     alert="${alert:--}"
     state="$(cut -f3 <<<"$row")"
     state="${state:-tracking}"
+    soonAlert="$(cut -f5 <<<"$row")"
+    soonAlert="${soonAlert:--}"
     evaluatedThisRun+="${number} "
 
     details="$(describeJob "$number")" || { echo "Couldn't read #${number}, retrying next run"; return 0; }
-    IFS=$'\t' read -r title url platforms web issueState helpWanted melvin dead proposals cPlus warnings comments <<<"$details"
+    IFS=$'\t' read -r title url platforms web issueState helpWanted melvin dead proposals cPlus warnings comments engagement <<<"$details"
     url="$(toRedirectURL "$url")"
 
     # Help Wanted jobs go through the POST NOW alert instead.
@@ -197,8 +209,24 @@ evaluateCandidate() {
             closeAlert "$alert" "$dead"
             echo "Closed candidate alert #${alert} for #${number}: ${dead}"
         fi
-        setCandidate "$number" "$alert" dead "$firstSeen"
+        if [[ "$soonAlert" != "-" ]]; then
+            closeAlert "$soonAlert" "$dead"
+            echo "Closed likely-soon alert #${soonAlert} for #${number}: ${dead}"
+        fi
+        setCandidate "$number" "$alert" dead "$firstSeen" "$soonAlert"
         return 0
+    fi
+
+    # Stage 2: the C+ is engaging without accepting Melvin's proposal, which has come hours to days before
+    # Help Wanted. This also runs for baseline issues, so jobs that were already open aren't missed.
+    if [[ "$soonAlert" == "-" && "$engagement" != "-" && "$web" != "no-web" ]] && isMelvinBeatable "$melvin"; then
+        body="$(printf '%s\n\n- Signals: **%s**\n- MelvinBot: %s\n- Proposals so far: **%s**\n- C+: %s\n- Platforms: %s\n- Warnings: %s\n\nThe C+ is engaging without accepting MelvinBot'"'"'s proposal. In the 2026-11 study this came before Help Wanted far more often than usual (a C+ who can'"'"'t reproduce it: 31%% of cases). Finish your proposal and approve it for the poster now.' \
+            "$url" "$engagement" "$(describeMelvin "$melvin")" "$proposals" "${cPlus/#-/unknown}" "$platforms" "$warnings")"
+        if [[ "$alert" != "-" ]]; then
+            body+="$(printf '\n\nCandidate alert: #%s' "$alert")"
+        fi
+        soonAlert="$(openAlert "Likely Help Wanted soon #${number}: ${title}" "$body" "hw-soon,${web}")"
+        echo "Likely-soon alert for #${number} (${engagement})"
     fi
 
     if [[ "$state" == "tracking" ]] && isMelvinUnsure "$melvin" && [[ "$web" != "no-web" && "$proposals" -le "$MAX_PROPOSALS" ]]; then
@@ -208,7 +236,7 @@ evaluateCandidate() {
         echo "Candidate alert for #${number} (Melvin ${melvin}, ${proposals} proposals)"
         state="alerted"
     fi
-    setCandidate "$number" "$alert" "$state" "$firstSeen"
+    setCandidate "$number" "$alert" "$state" "$firstSeen" "$soonAlert"
 }
 
 # When v3 first runs, issues that are already open are recorded as a baseline without alerts. They were
@@ -246,13 +274,15 @@ recheckCandidates() {
         echo "$NOW" >"$LAST_RECHECK"
     fi
 
-    # Read the rows up front, because evaluateCandidate rewrites the file.
-    while IFS=$'\t' read -r number alert state firstSeen; do
-        [[ "$state" == "tracking" || "$state" == "alerted" ]] || continue
+    # Read the rows up front, because evaluateCandidate rewrites the file. Baseline issues are re-checked too,
+    # but only stage 2 can alert on them (stage 1 only fires for "tracking").
+    while IFS=$'\t' read -r number alert state firstSeen soonAlert; do
+        [[ "$state" == "tracking" || "$state" == "alerted" || "$state" == "baseline" ]] || continue
+        [[ "$firstSeen" == "-" || -z "$firstSeen" ]] && continue
         [[ "$evaluatedThisRun" == *" ${number} "* ]] && continue
         age=$((NOW - $(epochOf "$firstSeen")))
         if ((age > TRACK_DAYS * 86400)); then
-            setCandidate "$number" "$alert" expired "$firstSeen"
+            setCandidate "$number" "$alert" expired "$firstSeen" "${soonAlert:--}"
         elif ((age < YOUNG_SECONDS)) || [[ "$isHourlyDue" == true ]]; then
             evaluateCandidate "$number" "$firstSeen"
         fi

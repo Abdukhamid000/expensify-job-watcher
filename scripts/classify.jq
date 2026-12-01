@@ -1,6 +1,6 @@
 # Reads one Expensify/App issue (gh issue view --json number,title,url,body,labels,state,assignees,comments)
 # and prints one tab-separated line describing how open the job is to contributors:
-#   title, url, platforms, web, state, helpWanted, melvin, deadReason, proposals, cPlus, warnings, comments
+#   title, url, platforms, web, state, helpWanted, melvin, deadReason, proposals, cPlus, warnings, comments, engagement
 #
 # "dead" only counts what the assigned team says (the C+ and engineers are the assignees), because
 # contributors often write "backend" or "couldn't reproduce" without it being the reviewers' call.
@@ -31,6 +31,7 @@ def oneLine: gsub("[\\t\\r\\n]+"; " ");
    # Checked before acceptance, because a C+ often pairs "this is a BE issue" with the 🎀👀🎀 sign-off.
    elif teamSays("BE issue|backend issue|is a backend|backend bug|needs? a backend|Auth PR|PHP side|handled internally|internal fix") then "the team says it's backend"
    elif teamSays("not a bug|not a real issue|working as expected|as designed|by design|intended behavio|this is expected") then "the team says it's expected behavior"
+   elif teamSays("Reviewing (the )?PR|Contributor\\+ Checklist|Reviewer Checklist") then "a PR is already in review"
    elif teamSays("PR (is )?(in review|up|ready)|working on (this|it)|will (take|work on|handle) this|already (been )?fixed") then "someone is already fixing it"
    elif teamSays("🎀|move forward with|LGTM|@MelvinBot,? (please )?implement|implement (this|your|the)") then "a proposal was accepted"
    else "-" end) as $dead
@@ -48,6 +49,17 @@ def oneLine: gsub("[\\t\\r\\n]+"; " ");
      then "MelvinBot points at the server" else empty end)
   ] | if length == 0 then "-" else join(", ") end) as $warnings
 | ([.comments[].body | (try (capture("Contributor-plus team member for initial proposal review - @(?<u>[A-Za-z0-9-]+)") | .u) catch empty)] | last // "-") as $cPlus
+# What the C+ is doing that has historically come before Help Wanted (2026-11 study: "can't reproduce" 31%,
+# reviewing soon 10%, questioning MelvinBot 8.5%, against 3% for External issues overall).
+| ([.comments[] | select(.author.login == $cPlus)]) as $cPlusComments
+| ([
+    (if ([$cPlusComments[] | select(.body | test("can'?t repro|cannot repro|not able to repro|couldn'?t repro|unable to repro|wasn'?t able to repro"; "i"))] | length) > 0
+     then "C+ can't reproduce it" else empty end),
+    (if ([$cPlusComments[] | select(.body | test("@MelvinBot") and (test("implement"; "i") | not))] | length) > 0
+     then "C+ is questioning MelvinBot" else empty end),
+    (if ([$cPlusComments[] | select(.body | test("\\breviewing\\b|\\bEOD\\b|review (it )?(today|tomorrow)|will review"; "i"))] | length) > 0
+     then "C+ is about to review" else empty end)
+  ] | if length == 0 then "-" else join(", ") end) as $engagement
 | [
     (.title | oneLine),
     .url,
@@ -62,7 +74,8 @@ def oneLine: gsub("[\\t\\r\\n]+"; " ");
     ([.comments[] | select((.author.login != "MelvinBot") and (.body | test("What is the root cause"; "i")))] | length),
     $cPlus,
     $warnings,
-    (.comments | length)
+    (.comments | length),
+    $engagement
   ]
 | map(tostring)
 | @tsv
