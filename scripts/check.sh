@@ -106,12 +106,6 @@ isMelvinUnsure() {
     [[ "$1" == "analysis" || "$1" == "timeout" || "$1" == "prop-low" ]]
 }
 
-# Whether Help Wanted can still follow. In the 2026-11 study, no issue where Melvin proposed with Medium or
-# High confidence got Help Wanted (0 of 79), while unstated confidence occasionally did.
-isMelvinBeatable() {
-    isMelvinUnsure "$1" || [[ "$1" == "prop-unknown" || "$1" == "none" ]]
-}
-
 # Sends a short copy of an alert to Telegram when TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are set. It writes
 # only to stderr, because callers capture openAlert's stdout as the alert number, and a failed send never
 # stops the watcher.
@@ -249,8 +243,9 @@ evaluateCandidate() {
     fi
 
     # Stage 2: the C+ is engaging without accepting Melvin's proposal, which has come hours to days before
-    # Help Wanted. This also runs for baseline issues, so jobs that were already open aren't missed.
-    if [[ "$soonAlert" == "-" && "$engagement" != "-" && "$web" != "no-web" ]] && isMelvinBeatable "$melvin"; then
+    # Help Wanted. This also runs for baseline issues, so jobs that were already open aren't missed. Melvin's
+    # confidence isn't a filter: #107503 had a Medium-confidence proposal and still got Help Wanted.
+    if [[ "$soonAlert" == "-" && "$engagement" != "-" && "$web" != "no-web" ]]; then
         body="$(printf '%s\n\n- Signals: **%s**\n- MelvinBot: %s\n- Proposals so far: **%s**\n- C+: %s\n- Platforms: %s\n- Warnings: %s\n\nThe C+ is engaging without accepting MelvinBot'"'"'s proposal. In the 2026-11 study this came before Help Wanted far more often than usual (a C+ who can'"'"'t reproduce it: 31%% of cases). Finish your proposal and approve it for the poster now.' \
             "$url" "$engagement" "$(describeMelvin "$melvin")" "$proposals" "${cPlus/#-/unknown}" "$platforms" "$warnings")"
         if [[ "$alert" != "-" ]]; then

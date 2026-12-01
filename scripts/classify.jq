@@ -15,8 +15,10 @@ def oneLine: gsub("[\\t\\r\\n]+"; " ");
 | ([.comments[] | select(.author.login as $author | $team | index($author))]) as $teamComments
 | ([.comments[] | select((.author.login | isBot | not) and (.author.login as $author | $team | index($author) | not))]) as $otherComments
 | ([.body | split("\n")[] | select(test("^\\s*- \\[[xX]\\]")) | sub("^\\s*- \\[[xX]\\]\\s*"; "")]) as $platforms
+# MelvinBot writes either "Confidence: High" or "**Medium confidence:**". Both are collected: capture() yields
+# nothing on a miss instead of failing, so a try/catch fallback never runs.
 | ([$melvinComments[].body
-    | (try (capture("Confidence: (?<c>[A-Za-z]+)") | .c) catch (try (capture("(?<c>low|medium|high) confidence"; "i") | .c) catch empty))
+    | ([capture("Confidence:\\W*(?<c>low|medium|high)"; "gi"), capture("(?<c>low|medium|high) confidence"; "gi")] | map(.c) | last // empty)
     | ascii_downcase] | last // "unknown") as $confidence
 | (if ([$melvinComments[] | select(.body | test("Implemented in \\[?draft PR|opened \\[?draft PR|Implemented and opened|Created \\[?draft"; "i"))] | length) > 0 then "implementing"
    elif ([$melvinComments[] | select(.body | test("## Proposal"))] | length) > 0 then "prop-\($confidence)"
@@ -50,13 +52,13 @@ def oneLine: gsub("[\\t\\r\\n]+"; " ");
   ] | if length == 0 then "-" else join(", ") end) as $warnings
 | ([.comments[].body | (try (capture("Contributor-plus team member for initial proposal review - @(?<u>[A-Za-z0-9-]+)") | .u) catch empty)] | last // "-") as $cPlus
 # What the C+ is doing that has historically come before Help Wanted (2026-11 study: "can't reproduce" 31%,
-# reviewing soon 10%, questioning MelvinBot 8.5%, against 3% for External issues overall).
+# reviewing soon 10%, asking MelvinBot anything but "implement" 8.5%, against 3% for External issues overall).
 | ([.comments[] | select(.author.login == $cPlus)]) as $cPlusComments
 | ([
     (if ([$cPlusComments[] | select(.body | test("can'?t repro|cannot repro|not able to repro|couldn'?t repro|unable to repro|wasn'?t able to repro"; "i"))] | length) > 0
      then "C+ can't reproduce it" else empty end),
     (if ([$cPlusComments[] | select(.body | test("@MelvinBot") and (test("implement"; "i") | not))] | length) > 0
-     then "C+ is questioning MelvinBot" else empty end),
+     then "C+ asked MelvinBot something" else empty end),
     (if ([$cPlusComments[] | select(.body | test("\\breviewing\\b|\\bEOD\\b|review (it )?(today|tomorrow)|will review"; "i"))] | length) > 0
      then "C+ is about to review" else empty end)
   ] | if length == 0 then "-" else join(", ") end) as $engagement
